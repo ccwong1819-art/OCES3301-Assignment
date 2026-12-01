@@ -1,0 +1,268 @@
+# Reproducibility seed
+SEED = 3301
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ---------------------------------------------------------
+# 1. Construct Open-Ocean 1D Equatorial SST Profiles (5°S–5°N)
+# ---------------------------------------------------------
+# Use detrended monthly anomalies (from Section 5.5) and stop at 280°E (80°W)
+# to exclude South American land grid cells that otherwise introduce NaNs.
+if "sst_monthly_detrended" not in globals():
+    climatology = sst_ep.groupby("time.month").mean("time")
+    sst_monthly_anom = sst_ep.groupby("time.month") - climatology
+    anom_mean = sst_monthly_anom.mean(dim=["lat", "lon"], skipna=True)
+    t_days = sst_monthly_anom["time"].values.astype("M8[D]").astype(np.float64)
+    t_days -= t_days[0]
+    p_anom = np.polyfit(t_days, anom_mean.values, deg=1)
+    sst_monthly_detrended = sst_monthly_anom - np.polyval(p_anom, t_days)[:, None, None]
+
+sst_eq = (
+    sst_monthly_detrended
+    .sel(lat=slice(-5, 5), lon=slice(120, 280))
+    .mean(dim="lat", skipna=True)
+    .dropna(dim="lon", how="any")
+)
+
+time_axis = pd.to_datetime(sst_eq["time"].values)
+sst_eq_vals = sst_eq.values  # Shape: (Time, Longitudes)
+n_times, n_lons = sst_eq_vals.shape
+
+# Causal 3-month trailing mean so future labels never leak into input month t
+sst_3m = sst_monthly_detrended.rolling(time=3, center=False).mean()
+
+# ---------------------------------------------------------
+# 2. Define 4-Fold Blocked Cross-Validation (70% Train / 20% Val / 10% Test)
+# ---------------------------------------------------------
+lead_months = 6
+gap = 6  # 6-month buffer gap so y_{t+6} targets never overlap across split boundaries
+valid_t = np.arange(2, n_times - lead_months)
+N = len(valid_t)
+
+# Hold out the final 10% chronologically as an untouched Test Set
+n_test = int(round(0.10 * N))
+test_idx = np.arange(N - n_test, N)
+
+# Partition the remaining ~90% development pool into 4 CV folds,
+# each allocating ~70% of total data to Train and 20% to Validation
+dev_end = N - n_test - gap
+n_val = int(round(0.20 * N))
+n_folds = 4
+val_starts = np.linspace(0, dev_end - n_val, n_folds, dtype=int)
+
+cv_splits = []
+for v_start in val_starts:
+    v_end = v_start + n_val
+    val_idx = np.arange(v_start, v_end)
+    train_left = np.arange(0, max(0, v_start - gap))
+    train_right = np.arange(min(dev_end, v_end + gap), dev_end)
+    train_idx = np.concatenate([train_left, train_right])
+    cv_splits.append((train_idx, val_idx))
+
+# Helper to assign 4 ENSO regimes using fold-specific Training EOFs only
+def build_fold_labels(train_indices):
+    train_time_idx = valid_t[train_indices]
+    train_3m = sst_3m.isel(time=train_time_idx)
+    wet_train = train_3m.stack(z=("lat", "lon")).dropna(dim="z", how="any")
+
+    pca_fold = PCA(n_components=2)
+    pcs_tr = pca_fold.fit_transform(wet_train.values)
+    pc_std = pcs_tr.std(axis=0)
+
+    eofs_tr = xr.DataArray(
+        pca_fold.components_,
+        dims=["mode", "z"],
+        coords={"mode": [1, 2], "z": wet_train.coords["z"]}
+    ).unstack("z")
+
+    # Enforce physical warm-phase signs matching Section 4.4
+    sign_1 = -1.0 if float(eofs_tr.sel(mode=1, lat=slice(-5, 5), lon=slice(190, 240)).mean()) < 0 else 1.0
+    sign_2 = -1.0 if float(eofs_tr.sel(mode=2, lat=slice(-5, 5), lon=slice(165, 215)).mean()) < 0 else 1.0
+
+    wet_valid = sst_3m.isel(time=slice(2, None)).stack(z=("lat", "lon")).sel(z=wet_train.coords["z"])
+    pcs_valid = (pca_fold.transform(wet_valid.values) / pc_std) * np.array([sign_1, sign_2])
+
+    pc1_all = np.zeros(n_times)
+    pc2_all = np.zeros(n_times)
+    pc1_all[2:] = pcs_valid[:, 0]
+    pc2_all[2:] = pcs_valid[:, 1]
+
+    # 0 = Neutral | 1 = Canonical El Niño | 2 = El Niño Modoki | 3 = La Niña
+    labels = np.zeros(n_times, dtype=np.int64)
+    labels[pc1_all <= -1.0] = 3
+    labels[(pc1_all >= 1.0) & (pc1_all > pc2_all)] = 1
+    labels[(pc2_all >= 1.0) & (pc2_all >= pc1_all) & (pc1_all > -1.0)] = 2
+    return labels
+
+# ---------------------------------------------------------
+# 3. Define the 1D Spatial CNN Architecture
+# ---------------------------------------------------------
+class SimpleEquatorialCNN(nn.Module):
+    def __init__(self, seq_len, num_classes=4):
+        super().__init__()
+        self.conv1 = nn.Conv1d(in_channels=1, out_channels=8, kernel_size=5, padding=2)
+        self.pool = nn.MaxPool1d(kernel_size=2)
+        self.conv2 = nn.Conv1d(in_channels=8, out_channels=16, kernel_size=3, padding=1)
+        flat_size = 16 * ((seq_len // 2) // 2)
+        self.fc1 = nn.Linear(flat_size, 32)
+        self.fc2 = nn.Linear(32, num_classes)
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(0.35)
+
+    def forward(self, x):
+        x = self.pool(self.relu(self.conv1(x)))
+        x = self.pool(self.relu(self.conv2(x)))
+        x = x.view(x.size(0), -1)
+        x = self.dropout(self.relu(self.fc1(x)))
+        return self.fc2(x)
+
+# ---------------------------------------------------------
+# 4. Run 4-Fold Cross-Validation Across Train / Val / Test
+# ---------------------------------------------------------
+num_epochs = 35
+all_train_losses = np.zeros((n_folds, num_epochs))
+all_val_losses   = np.zeros((n_folds, num_epochs))
+all_test_losses  = np.zeros((n_folds, num_epochs))
+
+fold_models_by_epoch = []  # Stores per-fold state_dicts to evaluate at CV best_epoch
+fold_test_datasets = []
+
+for fold, (train_idx, val_idx) in enumerate(cv_splits):
+    torch.manual_seed(SEED + fold)
+    np.random.seed(SEED + fold)
+
+    # Fit EOF labels & feature scaling strictly on this fold's 70% training split
+    state_labels = build_fold_labels(train_idx)
+    mu_train = sst_eq_vals[valid_t][train_idx].mean()
+    sd_train = sst_eq_vals[valid_t][train_idx].std()
+
+    X_norm = ((sst_eq_vals[valid_t] - mu_train) / sd_train)[:, np.newaxis, :].astype(np.float32)
+    y_targets = state_labels[valid_t + lead_months]
+
+    X_train = torch.tensor(X_norm[train_idx], device=device)
+    y_train = torch.tensor(y_targets[train_idx], device=device)
+    X_val   = torch.tensor(X_norm[val_idx], device=device)
+    y_val   = torch.tensor(y_targets[val_idx], device=device)
+    X_test  = torch.tensor(X_norm[test_idx], device=device)
+    y_test  = torch.tensor(y_targets[test_idx], device=device)
+
+    fold_test_datasets.append((X_test, y_targets[test_idx], state_labels[valid_t][test_idx]))
+
+    model = SimpleEquatorialCNN(seq_len=n_lons, num_classes=4).to(device)
+    counts = np.maximum(np.bincount(y_targets[train_idx], minlength=4).astype(np.float32), 1.0)
+    weights = torch.tensor((1.0 / np.sqrt(counts)), dtype=torch.float32, device=device)
+    weights = weights / weights.mean()
+
+    criterion = nn.CrossEntropyLoss(weight=weights)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-2)
+    train_loader = DataLoader(TensorDataset(X_train, y_train), batch_size=32, shuffle=True)
+
+    epoch_checkpoints = []
+    for epoch in range(num_epochs):
+        model.train()
+        running_loss = 0.0
+        for bx, by in train_loader:
+            optimizer.zero_grad()
+            loss = criterion(model(bx), by)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.item() * bx.size(0)
+        all_train_losses[fold, epoch] = running_loss / len(X_train)
+
+        model.eval()
+        with torch.no_grad():
+            all_val_losses[fold, epoch]  = criterion(model(X_val), y_val).item()
+            all_test_losses[fold, epoch] = criterion(model(X_test), y_test).item()
+
+        epoch_checkpoints.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+
+    fold_models_by_epoch.append(epoch_checkpoints)
+
+# Aggregate loss curves across CV folds and select Best Epoch from Validation Loss
+mean_train = all_train_losses.mean(axis=0)
+std_train  = all_train_losses.std(axis=0)
+mean_val   = all_val_losses.mean(axis=0)
+std_val    = all_val_losses.std(axis=0)
+mean_test  = all_test_losses.mean(axis=0)
+std_test   = all_test_losses.std(axis=0)
+
+best_epoch = int(np.argmin(mean_val) + 1)  # 1-indexed epoch
+best_val_loss = float(mean_val[best_epoch - 1])
+
+# Ensemble the 4 CV fold models restored at best_epoch on the 10% Test Set
+test_probs_ensemble = np.zeros((len(test_idx), 4), dtype=np.float32)
+for fold in range(n_folds):
+    eval_model = SimpleEquatorialCNN(seq_len=n_lons, num_classes=4).to(device)
+    eval_model.load_state_dict(fold_models_by_epoch[fold][best_epoch - 1])
+    eval_model.eval()
+    X_test_f, _, _ = fold_test_datasets[fold]
+    with torch.no_grad():
+        probs = torch.softmax(eval_model(X_test_f), dim=1).cpu().numpy()
+    test_probs_ensemble += probs / n_folds
+
+y_pred = test_probs_ensemble.argmax(axis=1)
+_, y_true, y_persistence = fold_test_datasets[-1]
+
+train_pct = np.mean([len(tr) / N for tr, _ in cv_splits])
+val_pct   = np.mean([len(va) / N for _, va in cv_splits])
+test_pct  = len(test_idx) / N
+
+print(f"Open-Ocean Equatorial Grid Points: {n_lons} (120°E–280°E)")
+print(f"4-Fold Blocked CV Split -> Train: {train_pct:.0%} | Validation: {val_pct:.0%} | Test: {test_pct:.0%}")
+print(f"Best CV Validation Epoch: {best_epoch} (Mean Val Loss: {best_val_loss:.4f})")
+print(f"Persistence Baseline (10% Test) -> Accuracy: {accuracy_score(y_true, y_persistence):.2%} | Macro-F1: {f1_score(y_true, y_persistence, average='macro', zero_division=0):.3f}")
+print(f"1D Spatial CNN CV    (10% Test) -> Accuracy: {accuracy_score(y_true, y_pred):.2%} | Macro-F1: {f1_score(y_true, y_pred, average='macro', zero_division=0):.3f}")
+
+# ---------------------------------------------------------
+# 5. Diagnostic Plot: 3-Set Loss Curves & Test Confusion Matrix
+# ---------------------------------------------------------
+class_names = ["Neutral", "Canonical\nEl Niño", "El Niño\nModoki", "La Niña"]
+epochs = np.arange(1, num_epochs + 1)
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
+
+# Left: Train (70%), Validation (20%), and Test (10%) Loss Curves + Best Epoch
+axes[0].plot(epochs, mean_train, label="Train Loss (70%)", color="#1b4f72", linewidth=2)
+axes[0].fill_between(epochs, mean_train - std_train, mean_train + std_train, color="#1b4f72", alpha=0.12)
+
+axes[0].plot(epochs, mean_val, label="Validation Loss (20%)", color="#d35400", linestyle="--", linewidth=2)
+axes[0].fill_between(epochs, mean_val - std_val, mean_val + std_val, color="#d35400", alpha=0.12)
+
+axes[0].plot(epochs, mean_test, label="Test Loss (10%)", color="#1e8449", linestyle="-.", linewidth=2)
+axes[0].fill_between(epochs, mean_test - std_test, mean_test + std_test, color="#1e8449", alpha=0.12)
+
+axes[0].axvline(
+    x=best_epoch,
+    color="#2e4053",
+    linestyle=":",
+    linewidth=2,
+    label=f"Best Epoch ({best_epoch})"
+)
+axes[0].scatter([best_epoch], [best_val_loss], color="#d35400", zorder=5, s=45)
+
+axes[0].set_xlim(0.5, num_epochs + 1.5)
+axes[0].set_title("4-Fold CV Learning Curves (70% / 20% / 10%)", fontsize=12, fontweight="bold")
+axes[0].set_xlabel("Epoch")
+axes[0].set_ylabel("Weighted Cross-Entropy Loss")
+axes[0].legend(loc="upper right", fontsize=9)
+axes[0].grid(True, alpha=0.3, linestyle=":")
+
+# Right: Out-of-Sample Test Confusion Matrix (10% Holdout at Best Epoch)
+cm = confusion_matrix(y_true, y_pred)
+im = axes[1].imshow(cm, cmap="Blues")
+for i in range(4):
+    for j in range(4):
+        axes[1].text(j, i, str(cm[i, j]), ha="center", va="center",
+                     color="white" if cm[i, j] > cm.max() / 2 else "black", fontweight="bold")
+
+axes[1].set_xticks(range(4))
+axes[1].set_yticks(range(4))
+axes[1].set_xticklabels(class_names, fontsize=9.5)
+axes[1].set_yticklabels(class_names, fontsize=9.5)
+axes[1].set_xlabel("Predicted Phase (t + 6 Months)")
+axes[1].set_ylabel("Observed Phase (t + 6 Months)")
+axes[1].set_title(f"10% Holdout Test Confusion Matrix (Epoch {best_epoch})", fontsize=12, fontweight="bold")
+plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04)
+
+plt.tight_layout()
+plt.show()
