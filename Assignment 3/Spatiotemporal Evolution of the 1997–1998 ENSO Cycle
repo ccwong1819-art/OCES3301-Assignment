@@ -1,0 +1,80 @@
+'''
+add this to the bottom of jupyter notebook to see the animation
+'''
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from IPython.display import HTML
+
+# Remove the 1910–2010 monthly climatology to isolate true SST anomalies
+climatology = sst_ep.groupby("time.month").mean("time")
+sst_monthly_anom = sst_ep.groupby("time.month") - climatology
+
+# Remove the secular linear trend from the basin-mean monthly anomalies
+anom_basin_mean = sst_monthly_anom.mean(dim=["lat", "lon"], skipna=True)
+t_days = sst_monthly_anom["time"].values.astype("M8[D]").astype(np.float64)
+t_days = t_days - t_days[0]
+p_anom = np.polyfit(t_days, anom_basin_mean.values, deg=1)
+sst_monthly_detrended = sst_monthly_anom - np.polyval(p_anom, t_days)[:, np.newaxis, np.newaxis]
+
+# Slice the 24-month 1997–1998 ENSO lifecycle
+sst_anim_data = sst_monthly_detrended.sel(time=slice("1997-01-01", "1998-12-31"))
+
+# ---------------------------------------------------------
+# 2. Initialize Pacific-Centered Cartopy Canvas
+# ---------------------------------------------------------
+proj = ccrs.PlateCarree(central_longitude=180)
+data_crs = ccrs.PlateCarree()
+
+fig, ax = plt.subplots(figsize=(12, 5.5), subplot_kw={"projection": proj})
+ax.set_extent([120, 300, -30, 30], crs=data_crs)
+ax.add_feature(cfeature.COASTLINE, linewidth=0.8, color="dimgray")
+ax.add_feature(cfeature.LAND, facecolor="lightgray", zorder=2)
+
+# Symmetric ±3.0 °C bounds preserve onset/decay contrast without clipping core structures
+vmax = 3.0
+
+mesh = ax.pcolormesh(
+    sst_anim_data.lon,
+    sst_anim_data.lat,
+    sst_anim_data.isel(time=0).values,
+    transform=data_crs,
+    cmap="RdBu_r",
+    vmin=-vmax,
+    vmax=vmax,
+    shading="auto"
+)
+
+gl = ax.gridlines(draw_labels=True, linewidth=0.5, color="gray", alpha=0.5, linestyle="--")
+gl.top_labels = False
+gl.right_labels = False
+
+cbar = plt.colorbar(mesh, ax=ax, orientation="vertical", pad=0.03, shrink=0.75, extend="both")
+cbar.set_label("Detrended SST Anomaly (°C)", fontsize=11)
+
+title = ax.set_title("", fontsize=13, fontweight="bold", pad=10)
+
+# ---------------------------------------------------------
+# 3. Frame Update Function & HTML5 Render
+# ---------------------------------------------------------
+def update(frame):
+    # Pass 2D array directly to match QuadMesh grid dimensions
+    mesh.set_array(sst_anim_data.isel(time=frame).values)
+    current_date = pd.to_datetime(sst_anim_data.time.values[frame]).strftime("%B %Y")
+    title.set_text(f"Equatorial Pacific Monthly SST Anomaly: {current_date}")
+    return mesh, title
+
+ani = animation.FuncAnimation(
+    fig,
+    update,
+    frames=len(sst_anim_data.time),
+    interval=250,
+    blit=False
+)
+
+plt.close(fig)  # Prevent duplicate static frame rendering in Jupyter
+HTML(ani.to_jshtml())
