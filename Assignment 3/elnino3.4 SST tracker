@@ -1,4 +1,6 @@
-# Wong Chin Chin 21176022
+'''
+this program can record the SST at a "date-temperature-save time" format, and convert to a monthly-average wide format, or import from the wide format.
+'''
 
 import csv
 import sys
