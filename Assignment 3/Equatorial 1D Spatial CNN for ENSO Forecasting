@@ -3,12 +3,6 @@ import torch.nn as nn
 from torch.utils.data import TensorDataset, DataLoader
 from sklearn.metrics import accuracy_score, f1_score, confusion_matrix
 
-# Shared data processing, in-fold PCA labeling, and plotting packages also used in Section 6
-import numpy as np
-import xarray as xr
-from sklearn.decomposition import PCA
-import matplotlib.pyplot as plt
-
 # Reproducibility seed
 SEED = 3301
 torch.manual_seed(SEED)
