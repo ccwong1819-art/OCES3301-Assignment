@@ -2,6 +2,14 @@
 add this to the bottom of jupyter notebook to see the animation
 '''
 
+'''
+Capstone Visualization: Spatiotemporal Evolution of the 1997–1998 ENSO Cycle
+
+To resolve sub-annual transitions smoothed out by the 12-month rolling filter (Section 4.2), we construct true monthly SST anomalies across the Equatorial Pacific by removing the 1910–2010 monthly seasonal cycle and subtracting the secular linear warming trend from `sst_ep`. Animating this 24-month detrended field from January 1997 to December 1998 captures the full lifecycle of the extreme cycle: rapid eastern-boundary warming, basin-wide westward expansion, and the abrupt mid-1998 transition into La Niña.
+
+Here we use the code below to visualize the evolution of the 1997–1998 ENSO Cycle:
+'''
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -75,6 +83,14 @@ ani = animation.FuncAnimation(
     interval=250,
     blit=False
 )
-
 plt.close(fig)  # Prevent duplicate static frame rendering in Jupyter
 HTML(ani.to_jshtml())
+
+
+'''
+#### Dynamic Observations & Diagnostic Takeaways
+
+* **Onset & Eastern Anchoring (Spring–Summer 1997):** Following near-neutral January–February 1997 conditions, strong positive SST anomalies emerge along the Peruvian coast in April–May 1997 as trade winds relax and coastal upwelling collapses.
+* **Mature Canonical Peak (November 1997–February 1998):** Intense warming ($> +3.0\,^\circ\text{C}$) spreads westward across the cold tongue past the Date Line, flanked by a western and subtropical cooling horseshoe matching Section 5.2 EOF1 geometry.
+* **Rapid Phase Reversal to La Niña (May–December 1998):** The warm tongue collapses abruptly in mid-1998 as delayed negative ocean-wave feedbacks shoal the eastern thermocline, flipping the eastern and central Pacific into a pronounced La Niña state by late 1998—an asymmetric warm-to-cold trajectory motivating time-resolved spatiotemporal inputs for predictive deep learning models.
+'''
