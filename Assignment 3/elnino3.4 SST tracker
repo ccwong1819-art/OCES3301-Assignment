@@ -1,0 +1,354 @@
+# Wong Chin Chin 21176022
+
+import csv
+import sys
+from datetime import datetime
+
+class SSTRecord:
+    """Class to store individual Sea Surface Temperature records."""
+    def __init__(self, year, month, temperature, timestamp=None):
+        self.year = int(year)
+        self.month = int(month)
+        self.temperature = float(temperature)
+        self.timestamp = timestamp if timestamp else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def __str__(self):
+        return f"{self.year}-{self.month:02d} | Temp: {self.temperature:.2f}°C | Edited: {self.timestamp}"
+
+
+class SSTDatabase:
+    """Class to manage the collection of records using a List data structure."""
+    def __init__(self):
+        self.records = []
+        self.sort_state = None  # Tracks current sort to prevent redundant sorting
+
+    def insert_record(self, record):
+        """Inserts a new record into the database."""
+        self.records.append(record)
+        self.sort_state = None  # Invalidate sort state because a new item was added
+        print(f"Success: Added record for {record.year}-{record.month:02d}.")
+
+    def delete_record(self, index):
+        """Deletes a record by its list index."""
+        if 0 <= index < len(self.records):
+            removed = self.records.pop(index)
+            print(f"Success: Deleted record for {removed.year}-{removed.month:02d}.")
+        else:
+            print("Error: Invalid index.")
+
+    def load_from_csv(self, filename):
+        """Reads data from the specified CSV file."""
+        try:
+            with open(filename, mode='r') as file:
+                reader = csv.reader(file)
+                next(reader) # Skip header
+                for row in reader:
+                    if len(row) == 4:
+                        self.records.append(SSTRecord(row[0], row[1], row[2], row[3]))
+            self.sort_state = None
+            print(f"Successfully loaded data from {filename}")
+        except FileNotFoundError:
+            print(f"Warning: '{filename}' not found. Creating a new empty file with headers.")
+            self.save_to_csv(filename)
+        except Exception as e:
+            print(f"Error reading file: {e}")
+
+    def load_from_wide_format(self, filename):
+        """Imports data from a wide format CSV. Errors on empty files or missing data."""
+        try:
+            with open(filename, mode='r') as file:
+                reader = csv.reader(file)
+                
+                # Check if the file is completely empty
+                try:
+                    header = next(reader)
+                except StopIteration:
+                    print(f"Error: '{filename}' is completely empty.")
+                    return
+
+                new_records = []
+                row_count = 0
+                
+                for line_num, row in enumerate(reader, start=2):
+                    row_count += 1
+                    
+                    # Check for missing columns (must be exactly 13: 1 Year + 12 Months)
+                    if len(row) < 13:
+                        print(f"Error: Missing data column(s) on row {line_num}. Import aborted.")
+                        return
+                    
+                    try:
+                        year = int(row[0])
+                        for month_idx in range(1, 13):
+                            temp_str = row[month_idx].strip()
+                            
+                            # Check for missing cell data
+                            if temp_str == "":
+                                print(f"Error: Missing temperature data on row {line_num}, month {month_idx}. Import aborted.")
+                                return
+                            
+                            temp = float(temp_str)
+                            new_records.append(SSTRecord(year, month_idx, temp))
+                    except ValueError:
+                        print(f"Error: Invalid or corrupted data on row {line_num}. Import aborted.")
+                        return
+
+                # Check if the file had a header but no actual data
+                if row_count == 0:
+                    print(f"Error: '{filename}' contains no data rows.")
+                    return
+                
+                # If all checks pass, commit the new records to the database
+                self.records.extend(new_records)
+                self.sort_state = None
+                print(f"Success: Imported {len(new_records)} monthly records from '{filename}'.")
+                
+        except FileNotFoundError:
+            print(f"Error: '{filename}' not found.")
+        except Exception as e:
+            print(f"Error reading wide format file: {e}")
+
+    def save_to_csv(self, filename):
+        """Writes current data back to the CSV file."""
+        try:
+            with open(filename, mode='w', newline='') as file:
+                writer = csv.writer(file)
+                writer.writerow(["Year", "Month", "Temperature", "Edit_Timestamp"])
+                for rec in self.records:
+                    writer.writerow([rec.year, rec.month, rec.temperature, rec.timestamp])
+        except PermissionError:
+            print(f"\nError: Permission denied. Close '{filename}' if it is open in Excel.")
+        except Exception as e:
+            print(f"Error writing to file: {e}")
+
+    def search_records(self, target_year=None, target_month=None):
+        """
+        Implements Binary Search Algorithm. 
+        Time Complexity: O(log N). Requires the list to be sorted first.
+        """
+        results = []
+        
+        if target_year is not None:
+            # Binary Search requires sorted data. Sort by year if not already sorted.
+            if self.sort_state != 'year_asc':
+                self.sort_records('year', reverse=False, silent=True)
+            
+            low = 0
+            high = len(self.records) - 1
+            first_match_idx = -1
+            
+            # Left-Most Binary Search to find the first occurrence of the year
+            while low <= high:
+                mid = (low + high) // 2
+                mid_val = self.records[mid].year
+                
+                if mid_val == target_year:
+                    first_match_idx = mid
+                    high = mid - 1  # Keep searching left for earlier months
+                elif mid_val < target_year:
+                    low = mid + 1
+                else:
+                    high = mid - 1
+                    
+            # Collect all matching records for that year
+            if first_match_idx != -1:
+                idx = first_match_idx
+                while idx < len(self.records) and self.records[idx].year == target_year:
+                    if target_month is None or self.records[idx].month == target_month:
+                        results.append((idx, self.records[idx]))
+                    idx += 1
+                    
+        elif target_month is not None:
+            # Sort by month if searching only by month
+            if self.sort_state != 'month_asc':
+                self.sort_records('month', reverse=False, silent=True)
+                
+            low = 0
+            high = len(self.records) - 1
+            first_match_idx = -1
+            
+            while low <= high:
+                mid = (low + high) // 2
+                mid_val = self.records[mid].month
+                
+                if mid_val == target_month:
+                    first_match_idx = mid
+                    high = mid - 1 
+                elif mid_val < target_month:
+                    low = mid + 1
+                else:
+                    high = mid - 1
+                    
+            if first_match_idx != -1:
+                idx = first_match_idx
+                while idx < len(self.records) and self.records[idx].month == target_month:
+                    results.append((idx, self.records[idx]))
+                    idx += 1
+                    
+        return results
+
+    def sort_records(self, sort_type, reverse=False, silent=False):
+        """
+        Implements TimSort Algorithm via Python's built-in .sort().
+        Time Complexity: O(N) best case, O(N log N) worst case.
+        """
+        state_key = f"{sort_type}_{'desc' if reverse else 'asc'}"
+        
+        # Skip sorting if data is already in the requested order
+        if self.sort_state == state_key:
+            if not silent:
+                print(f"Data is already sorted by {sort_type.capitalize()}.")
+            return
+
+        if sort_type == 'year':
+            key_func = lambda x: (x.year, x.month)
+        elif sort_type == 'month':
+            key_func = lambda x: (x.month, x.year)
+        elif sort_type == 'temp':
+            key_func = lambda x: x.temperature
+        elif sort_type == 'time':
+            key_func = lambda x: x.timestamp
+        else:
+            if not silent: print("Error: Invalid sort type.")
+            return
+
+        self.records.sort(key=key_func, reverse=reverse)
+        self.sort_state = state_key
+        
+        if not silent:
+            order_str = "Descending" if reverse else "Ascending"
+            print(f"Data successfully sorted by {sort_type.capitalize()} in {order_str} order.")
+
+    def export_to_wide_format(self, export_filename):
+        """Exports data to a 13-column format (Year + 12 Months)."""
+        wide_data = {}
+        # Group data by year and month
+        for rec in self.records:
+            if rec.year not in wide_data:
+                wide_data[rec.year] = [[] for _ in range(12)]
+            wide_data[rec.year][rec.month - 1].append(rec.temperature)
+
+        try:
+            with open(export_filename, mode='w', newline='') as file:
+                writer = csv.writer(file)
+                writer.writerow(["Year", "Jan", "Feb", "Mar", "Apr", "May", "Jun", 
+                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
+                
+                # Calculate averages and write to CSV
+                for year in sorted(wide_data.keys()):
+                    row = [year]
+                    for month_temps in wide_data[year]:
+                        if len(month_temps) > 0:
+                            mean_temp = sum(month_temps) / len(month_temps)
+                            row.append(round(mean_temp, 2)) 
+                        else:
+                            row.append("")
+                    writer.writerow(row)
+            print(f"Success: Wide format data exported to '{export_filename}'.")
+        except PermissionError:
+            print(f"\nError: Permission denied. Close '{export_filename}' if it is open in Excel.")
+        except Exception as e:
+            print(f"Error exporting file: {e}")
+
+
+def main():
+    db = SSTDatabase()
+    filename = "elnino34_long.csv" 
+    wide_filename = "elnino34_wide_export.csv"
+    
+    db.load_from_csv(filename)
+
+    while True:
+        print("\n--- Elnino 3.4 SST Tracker ---")
+        print("1. View all records")
+        print("2. Add new monthly record")
+        print("3. Delete a record (by index)")
+        print("4. Search by Year/Month (Binary Search)")
+        print("5. Sort Data (TimSort)")
+        print("6. Import from Wide Format")        
+        print("7. Export to Wide Format")
+        print("8. Save and Exit")
+        
+        choice = input("Enter your choice (1-8): ").strip()
+
+        if choice == '1':
+            if len(db.records) == 0:
+                print("\nNo records found. The database is currently empty.")
+            else:
+                for i, rec in enumerate(db.records):
+                    print(f"[{i}] {rec}")
+                
+        elif choice == '2':
+            try:
+                year = int(input("Enter Year (YYYY): "))
+                month = int(input("Enter Month (1-12): "))
+                if month < 1 or month > 12:
+                    print("Error: Month must be between 1 and 12.")
+                    continue
+                temp = float(input("Enter Temperature Anomaly (°C): "))
+                db.insert_record(SSTRecord(year, month, temp))
+                db.save_to_csv(filename)
+            except ValueError:
+                print("Error: Invalid numeric input.")
+                
+        elif choice == '3':
+            try:
+                idx = int(input("Enter the index of the record to delete: "))
+                db.delete_record(idx)
+                db.save_to_csv(filename)
+            except ValueError:
+                print("Error: Index must be an integer.")
+                
+        elif choice == '4':
+            year_input = input("Enter Year to search (YYYY) or press Enter to skip: ")
+            target_year = int(year_input) if year_input.strip() else None
+            
+            month_input = input("Enter Month (1-12) or press Enter to skip: ")
+            target_month = int(month_input) if month_input.strip() else None
+            
+            if target_year is None and target_month is None:
+                print("Error: Provide Year or Month.")
+                continue
+                
+            results = db.search_records(target_year, target_month)
+            if results:
+                print(f"\nFound {len(results)} matching record(s):")
+                for original_idx, r in results:
+                    print(f"  - [Index: {original_idx}] {r}")
+            else:
+                print("\nNo matching records found.")
+                
+        elif choice == '5':
+            print("\nSort Options: A (Year), B (Month), C (Temperature), D (Edit Time)")
+            sort_choice = input("Enter sort choice (A-D): ").strip().upper()
+            
+            if sort_choice in ['A', 'B', 'C', 'D']:
+                order_choice = input("Sort Ascending (A) or Descending (D)? (Default: A): ").strip().upper()
+                is_reverse = (order_choice == 'D') 
+                
+                sort_map = {'A': 'year', 'B': 'month', 'C': 'temp', 'D': 'time'}
+                db.sort_records(sort_map[sort_choice], is_reverse)
+                db.save_to_csv(filename)
+            else:
+                print("Error: Invalid sort choice.")
+
+        elif choice == '6':
+            import_file = input(f"Enter wide format filename to import (default: {wide_filename}): ")
+            if not import_file.strip():
+                import_file = wide_filename
+            db.load_from_wide_format(import_file)
+            db.save_to_csv(filename)
+
+        elif choice == '7':
+            db.export_to_wide_format(wide_filename)
+            
+        elif choice == '8':
+            db.save_to_csv(filename)
+            print("Exiting program.")
+            sys.exit()
+            
+        else:
+            print("Error: Invalid choice. Please select 1-8.")
+
+if __name__ == "__main__":
+    main()
